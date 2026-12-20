@@ -48,6 +48,11 @@ function GoodreadsParser.parse_user_id(text)
   if not text or text == "" then return nil end
   local id = text:match("/review/list/(%d+)")
   if id then return id end
+  -- Home feed embeds the signed-in user in CurrentUserStore (not the first
+  -- /user/show/ link, which may belong to someone else in the newsfeed).
+  id = text:match('CurrentUserStore%.initializeWith%(%{"currentUser":%{[^}]-'
+    .. '"profileUrl":"/user/show/(%d+)')
+  if id then return id end
   id = text:match("/user/show/(%d+)")
   if id then return id end
   id = text:match("gr_user_id['\"]?%s*[:=]%s*['\"]?(%d+)")

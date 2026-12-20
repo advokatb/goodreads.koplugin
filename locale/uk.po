@@ -294,8 +294,8 @@ msgid "Test connection"
 msgstr "Перевірити з'єднання"
 
 #: goodreads_menu.lua
-msgid "Check that the pasted cookies still work (GET /review/list). Distinguishes an expired session from an AWS WAF block."
-msgstr "Перевіряє, що вставлені cookies ще працюють (GET /review/list). Відрізняє прострочену сесію від блокування AWS WAF."
+msgid "Check that the pasted cookies still work (loads the Goodreads home page for CSRF). Distinguishes an expired session from an AWS WAF block."
+msgstr "Перевіряє, що вставлені cookies ще працюють (завантажує головну Goodreads для CSRF). Відрізняє прострочену сесію від блокування AWS WAF."
 
 #: goodreads_menu.lua
 msgid "Autolink by GOODREADS identifier"

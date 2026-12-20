@@ -276,7 +276,7 @@ msgid "Test connection"
 msgstr ""
 
 #: goodreads_menu.lua
-msgid "Check that the pasted cookies still work (GET /review/list). Distinguishes an expired session from an AWS WAF block."
+msgid "Check that the pasted cookies still work (loads the Goodreads home page for CSRF). Distinguishes an expired session from an AWS WAF block."
 msgstr ""
 
 #: goodreads_menu.lua

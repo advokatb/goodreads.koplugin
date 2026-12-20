@@ -536,7 +536,7 @@ function GoodreadsMenu:getSettingsSubMenuItems()
           self.plugin:testConnection()
         end
       end,
-      help_text = _("Check that the pasted cookies still work (GET /review/list). Distinguishes an expired session from an AWS WAF block."),
+      help_text = _("Check that the pasted cookies still work (loads the Goodreads home page for CSRF). Distinguishes an expired session from an AWS WAF block."),
     },
     {
       text_func = function()

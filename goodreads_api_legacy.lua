@@ -15,7 +15,7 @@ local socketutil    = require("socketutil")
 local GoodreadsParser = require("goodreads_parser")
 
 local BASE_URL = "https://www.goodreads.com"
-local USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+local USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 local PARSE_ERROR = _("Could not parse the Goodreads response. The site may have changed.")
 
 local STATUS_BY_SHELF = {
@@ -176,6 +176,17 @@ local function report_error(self, err)
   if self.on_error then self.on_error(err) end
 end
 
+--- Read-only HTML fetches (review/edit, book/show): WAF is common in 2026-12;
+-- log and return empty data, do not pop the AWS dialog during background refresh.
+local function report_read_error(self, err)
+  if err == "waf_challenge" or err == PARSE_ERROR then
+    logger.warn("Goodreads: " .. tostring(err) .. " (skipped read-only fetch)")
+    if self.quiet then return end
+    return
+  end
+  report_error(self, err)
+end
+
 function GoodreadsApiLegacy:_update_cookies_from_response(set_cookie_header)
   if not set_cookie_header or not self.settings then return end
   local current_cookie = self.settings:getCookie()
@@ -320,16 +331,30 @@ function GoodreadsApiLegacy:_request(method, url, body, extra_headers, opts)
       or code_num == 307 or code_num == 308) then
     local loc = resp_headers and (resp_headers.location or resp_headers.Location)
     if loc and loc ~= "" then
+      local next_url = absolute_url(loc)
+      local current_url = absolute_url(url)
       local next_opts = {}
       for k, v in pairs(opts) do next_opts[k] = v end
+      -- Rails session bootstrap: 302 to the same URL with Set-Cookie. Follow
+      -- Location blindly and the client loops until max hops (review/edit).
+      if next_url == current_url then
+        if set_cookie and not opts._same_url_retried then
+          next_opts._same_url_retried = true
+          next_opts._redirect_hops = hops
+          local hop_cookie = opts._cookie_override or cookie
+          next_opts._cookie_override = merge_set_cookie(hop_cookie, set_cookie)
+          logger.info("Goodreads: same-URL 302 on " .. url .. ", retry with Set-Cookie")
+          return self:_request("GET", url, nil, extra_headers, next_opts)
+        end
+        logger.warn("Goodreads: redirect loop on " .. url)
+        return code_num, response_body, resp_headers
+      end
       next_opts._redirect_hops = hops + 1
-      -- Rails session bootstrap issues _session_id2 on a same-URL 302; the next
-      -- hop must present that cookie or the redirect repeats forever.
       if set_cookie then
         local hop_cookie = opts._cookie_override or cookie
         next_opts._cookie_override = merge_set_cookie(hop_cookie, set_cookie)
       end
-      return self:_request("GET", absolute_url(loc), nil, extra_headers, next_opts)
+      return self:_request("GET", next_url, nil, extra_headers, next_opts)
     end
   end
 
@@ -339,13 +364,43 @@ end
 function GoodreadsApiLegacy:_csrf_urls()
   local urls = {}
   local user_id = self.settings and self.settings:getUserId()
-  -- /review/list is classic Rails and is less often WAF-challenged than GET /.
+  -- Logged-in GET / still exposes the Rails CSRF meta (2026-12). /review/list
+  -- often returns AWS WAF HTTP 202 even with valid cookies — try it only after /.
+  table.insert(urls, BASE_URL .. "/")
+  -- Often still 200 when / and /review/list return AWS WAF 202 (2026-12).
+  table.insert(urls, BASE_URL .. "/reading_sessions/new?book_id=1")
   if user_id then
     table.insert(urls, BASE_URL .. "/review/list/" .. user_id .. "?shelf=read")
   end
   table.insert(urls, BASE_URL .. "/review/list")
-  table.insert(urls, BASE_URL .. "/")
   return urls
+end
+
+--- JSON auto_complete works when navigation GETs are WAF-blocked but cookies are fine.
+function GoodreadsApiLegacy:_xhr_session_probe()
+  local extra = {
+    ["Accept"]           = "*/*",
+    ["X-Requested-With"] = "XMLHttpRequest",
+    ["Referer"]          = BASE_URL .. "/",
+  }
+  if self._csrf_token and self._csrf_token ~= "" then
+    extra["X-CSRF-Token"] = self._csrf_token
+  end
+  local code, response, headers = self:_request(
+    "GET",
+    BASE_URL .. "/book/auto_complete?format=json&q=the",
+    nil,
+    extra
+  )
+  if not code then return false end
+  local auth_err = self:_auth_error(code, response, headers)
+  if auth_err == "session_expired" then return false end
+  if auth_err == "waf_challenge" then return false end
+  if code == 200 and response and response ~= "" and not response:match("^%s*<") then
+    local ok = pcall(json.decode, response)
+    return ok
+  end
+  return false
 end
 
 function GoodreadsApiLegacy:_absorb_session_page(body)
@@ -372,6 +427,7 @@ function GoodreadsApiLegacy:_ensure_csrf_token(force)
   }
 
   local token
+  local saw_waf = false
   for _i, url in ipairs(self:_csrf_urls()) do
     local code, body, resp_headers = self:_request(
       "GET", url, nil, html_headers, { follow_redirects = true }
@@ -381,19 +437,25 @@ function GoodreadsApiLegacy:_ensure_csrf_token(force)
       return nil
     end
     local auth_err = self:_auth_error(code, body, resp_headers)
-    if auth_err then
+    if auth_err == "waf_challenge" then
+      saw_waf = true
+      logger.info("Goodreads: WAF on CSRF fetch " .. url .. " — trying next URL")
+    elseif auth_err then
       self:reset_csrf_token()
       report_error(self, auth_err)
       return nil
-    end
-    if code == 200 then
+    elseif code == 200 then
       token = self:_absorb_session_page(body or "")
       if token then break end
     end
   end
 
   if not token then
-    report_error(self, PARSE_ERROR)
+    if saw_waf then
+      report_error(self, "waf_challenge")
+    else
+      report_error(self, PARSE_ERROR)
+    end
     return nil
   end
 
@@ -419,6 +481,7 @@ function GoodreadsApiLegacy:test_session()
     ["X-Requested-With"] = nil,
   }
   local last_err
+  local saw_waf = false
   for _i, url in ipairs(self:_csrf_urls()) do
     local code, body, resp_headers = self:_request(
       "GET", url, nil, html_headers, { follow_redirects = true }
@@ -427,11 +490,14 @@ function GoodreadsApiLegacy:test_session()
       return { ok = false, error = "no_network" }
     end
     local auth_err = self:_auth_error(code, body, resp_headers)
-    if auth_err then
+    if auth_err == "waf_challenge" then
+      saw_waf = true
+      last_err = auth_err
+      logger.info("Goodreads: WAF on test_session " .. url .. " — trying next URL")
+    elseif auth_err then
       self:reset_csrf_token()
       return { ok = false, error = auth_err }
-    end
-    if code == 200 then
+    elseif code == 200 then
       local token = self:_absorb_session_page(body or "")
       if token then
         self._csrf_token = token
@@ -440,9 +506,19 @@ function GoodreadsApiLegacy:test_session()
           user_id = self.settings and self.settings:getUserId() or nil,
         }
       end
+      last_err = PARSE_ERROR
     else
       last_err = T(_("Network error: %1"), tostring(code))
     end
+  end
+  if self:_xhr_session_probe() then
+    return {
+      ok      = true,
+      user_id = self.settings and self.settings:getUserId() or nil,
+    }
+  end
+  if saw_waf and not last_err then
+    last_err = "waf_challenge"
   end
   return { ok = false, error = last_err or PARSE_ERROR }
 end
@@ -543,16 +619,16 @@ function GoodreadsApiLegacy:get_book(book_id)
     { follow_redirects = true }
   )
   if not code then
-    report_error(self, _("No network connection"))
+    report_read_error(self, _("No network connection"))
     return nil
   end
   local auth_err = self:_auth_error(code, body, headers)
   if auth_err then
-    report_error(self, auth_err)
+    report_read_error(self, auth_err)
     return nil
   end
   if code ~= 200 then
-    report_error(self, T(_("Network error: %1"), tostring(code)))
+    logger.warn("Goodreads: book/show HTTP " .. tostring(code))
     return nil
   end
 
@@ -600,23 +676,23 @@ function GoodreadsApiLegacy:get_review_state(book_id)
     { follow_redirects = true }
   )
   if not code then
-    report_error(self, _("No network connection"))
-    return nil
+    report_read_error(self, _("No network connection"))
+    return { ok = false, error = "no_network" }
   end
   local auth_err = self:_auth_error(code, body, headers)
   if auth_err then
-    report_error(self, auth_err)
-    return nil
+    report_read_error(self, auth_err)
+    return { ok = false, error = auth_err }
   end
   if code ~= 200 then
-    report_error(self, T(_("Network error: %1"), tostring(code)))
-    return nil
+    logger.warn("Goodreads: review/edit HTTP " .. tostring(code))
+    return { ok = false, error = T(_("Network error: %1"), tostring(code)) }
   end
 
   local parsed = GoodreadsParser.parse_review_edit(body or "")
   if not parsed then
-    report_error(self, PARSE_ERROR)
-    return nil
+    report_read_error(self, PARSE_ERROR)
+    return { ok = false, error = "parse_error" }
   end
 
   if parsed.exclusive_shelves and self.settings then

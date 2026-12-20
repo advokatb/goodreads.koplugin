@@ -1,9 +1,16 @@
 # Changelog
 
+## [0.5.1] - 2026-12-20
+
+### Fixed
+- WAF-safe session/CSRF, Test connection UX, review/edit redirect fix
+
 ## [0.5.0] - 2026-10-02
 
 ### Added
-- **Waiting to sync** in Settings: list queued progress/status updates, **Sync now**, **Retry failed**, **Clear failed**. Failed items stay after a few attempts instead of vanishing.
+- **Waiting to sync** in Settings: list queued progress/status updates, **Sync now**,
+  **Retry failed**, **Clear failed**. Failed items stay after a few attempts instead
+  of vanishing.
 - Progress POST that still returns **404** after a CSRF refresh adds the book to
   **Currently reading** and retries once (unshelved book).
 - Warning when auto-track opens a book whose exclusive shelf on the site is not

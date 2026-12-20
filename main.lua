@@ -754,6 +754,33 @@ function GoodreadsPlugin:_flushQueue()
   self:_flushFinish(sent, pending_left)
 end
 
+function GoodreadsPlugin:_testConnectionMessage(err)
+  if err == "no_network" then
+    return _("Goodreads: no network connection")
+  end
+  if err == "no_cookies" then
+    return _("Goodreads: no session cookies. Paste them in Settings → Session cookies.")
+  end
+  if err == "session_expired" then
+    return _([[Goodreads: session expired.
+
+Update cookies in Goodreads → Settings → Session cookies,
+or in goodreads_config.lua (DevTools → Application → Cookies → goodreads.com).
+
+You do not need to restart KOReader — changes apply immediately.]])
+  end
+  if err == "waf_challenge" then
+    return _([[Goodreads: AWS blocked the request.
+
+Refresh cookies from a logged-in browser (include aws-waf-token).
+Paste them in Goodreads → Settings → Session cookies,
+or in goodreads_config.lua.
+
+You do not need to restart KOReader — changes apply immediately.]])
+  end
+  return T(_("Goodreads: %1"), tostring(err or _("Connection failed")))
+end
+
 function GoodreadsPlugin:testConnection()
   if not self:_hasSession() then
     UIManager:show(InfoMessage:new {
@@ -762,13 +789,30 @@ function GoodreadsPlugin:testConnection()
     })
     return
   end
-  self:_withWifi(function()
+  local wifi_ok = self:_withWifi(function()
     local loading = InfoMessage:new { text = _("Testing Goodreads connection…") }
     UIManager:show(loading)
     UIManager:scheduleIn(0.1, function()
-      local result = Api:test_session()
+      local ok, result = pcall(function()
+        return Api:test_session()
+      end)
       UIManager:close(loading)
-      if result and result.ok then
+      if not ok then
+        logger.err("Goodreads: test_session crashed:", result)
+        UIManager:show(InfoMessage:new {
+          text = T(_("Goodreads: %1"), tostring(result)),
+          icon = "notice-warning",
+        })
+        return
+      end
+      if type(result) ~= "table" then
+        UIManager:show(InfoMessage:new {
+          text = _("Goodreads: Connection failed"),
+          icon = "notice-warning",
+        })
+        return
+      end
+      if result.ok then
         local uid = result.user_id
         local text = uid
           and T(_("Goodreads: connection OK (user %1)"), tostring(uid))
@@ -778,27 +822,22 @@ function GoodreadsPlugin:testConnection()
           text = text .. "\n" .. T(_("Waiting to sync: %1"), tostring(n))
         end
         UIManager:show(InfoMessage:new { text = text })
-        self:_flushQueue()
+        pcall(function() self:_flushQueue() end)
         return
       end
-      local err = result and result.error
-      if err == "no_network" then
-        UIManager:show(InfoMessage:new {
-          text = _("Goodreads: no network connection"),
-          icon = "notice-warning",
-        })
-      elseif err == "session_expired" or err == "no_cookies" then
-        self:_handleApiError("session_expired")
-      elseif err == "waf_challenge" then
-        self:_handleApiError("waf_challenge")
-      else
-        UIManager:show(InfoMessage:new {
-          text = T(_("Goodreads: %1"), tostring(err or _("Connection failed"))),
-          icon = "notice-warning",
-        })
-      end
+      local text = self:_testConnectionMessage(result.error)
+      UIManager:show(InfoMessage:new {
+        text = text,
+        icon = "notice-warning",
+      })
     end)
   end, false, true)
+  if not wifi_ok then
+    UIManager:show(InfoMessage:new {
+      text = _("Goodreads: no network connection"),
+      icon = "notice-warning",
+    })
+  end
 end
 
 function GoodreadsPlugin:_canAutoSync(filename, opts)
