@@ -1,9 +1,18 @@
 # Changelog
 
+## [0.5.2] - 2026-12-22
+
+### Fixed
+- **`/review/edit/`:** parse shelf, rating, and reading sessions from the RSC stream (`goodreads_review_page.lua`.
+  **Date finished** uses the page’s `Next-Action` submit when the old Rails form is gone; no more “session count unknown” / skipped dates on Read.
+- CSRF fetch tries **`/review/list`** before other pages; WAF on one URL does not abort until all candidates are tried.
+- Cache CSRF from **`/review/edit/{id}`** when refreshing remote shelf state.
+
 ## [0.5.1] - 2026-12-20
 
 ### Fixed
 - WAF-safe session/CSRF, Test connection UX, review/edit redirect fix
+
 
 ## [0.5.0] - 2026-10-02
 

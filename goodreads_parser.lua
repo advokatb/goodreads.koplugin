@@ -126,15 +126,28 @@ function GoodreadsParser.parse_review_edit(html)
     shelf = GoodreadsParser.parse_chosen_exclusive(html)
       or GoodreadsParser.parse_read_status(html)
   end
-  return {
+  local out = {
     shelf             = shelf,
     rating            = rating and tonumber(rating) or 0,
     review_id         = review_id,
     exclusive_shelves = GoodreadsParser.parse_exclusive_shelves(html),
-    session_count     = tonumber(session_count) or 0,
+    session_count     = tonumber(session_count),
     review_text       = review_text or "",
     notes             = notes or "",
   }
+  -- Next.js review edit (December 2026): shelf/sessions live in the RSC stream.
+  if out.session_count == nil then
+    local ok, page = pcall(function() return require("goodreads_review_page").parse(html) end)
+    if ok and page then
+      out.shelf = page.shelf or out.shelf
+      out.session_count = page.session_count
+      out.review_id = page.review_id or out.review_id
+      if (out.rating or 0) == 0 then out.rating = page.rating or 0 end
+      out.review_text = page.review_text or out.review_text
+      out.notes = page.notes or out.notes
+    end
+  end
+  return out
 end
 
 --- Row id from GET /reading_sessions/new?book_id= (HTML table row fragment).

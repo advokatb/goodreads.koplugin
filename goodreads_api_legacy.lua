@@ -364,15 +364,13 @@ end
 function GoodreadsApiLegacy:_csrf_urls()
   local urls = {}
   local user_id = self.settings and self.settings:getUserId()
-  -- Logged-in GET / still exposes the Rails CSRF meta (2026-12). /review/list
-  -- often returns AWS WAF HTTP 202 even with valid cookies — try it only after /.
-  table.insert(urls, BASE_URL .. "/")
-  -- Often still 200 when / and /review/list return AWS WAF 202 (2026-12).
-  table.insert(urls, BASE_URL .. "/reading_sessions/new?book_id=1")
+  -- Classic Rails list pages first; one WAF 202 must not block the next URL (Aleph 1.5.11).
   if user_id then
     table.insert(urls, BASE_URL .. "/review/list/" .. user_id .. "?shelf=read")
   end
   table.insert(urls, BASE_URL .. "/review/list")
+  table.insert(urls, BASE_URL .. "/reading_sessions/new?book_id=1")
+  table.insert(urls, BASE_URL .. "/")
   return urls
 end
 
@@ -451,11 +449,8 @@ function GoodreadsApiLegacy:_ensure_csrf_token(force)
   end
 
   if not token then
-    if saw_waf then
-      report_error(self, "waf_challenge")
-    else
-      report_error(self, PARSE_ERROR)
-    end
+    self:reset_csrf_token()
+    report_error(self, saw_waf and "waf_challenge" or PARSE_ERROR)
     return nil
   end
 
@@ -695,6 +690,9 @@ function GoodreadsApiLegacy:get_review_state(book_id)
     return { ok = false, error = "parse_error" }
   end
 
+  local page_token = GoodreadsParser.parse_csrf_token(body or "")
+  if page_token then self._csrf_token = page_token end
+
   if parsed.exclusive_shelves and self.settings then
     self.settings:setExclusiveShelves(parsed.exclusive_shelves)
   end
@@ -705,7 +703,7 @@ function GoodreadsApiLegacy:get_review_state(book_id)
     status         = parsed.shelf and STATUS_BY_SHELF[parsed.shelf] or nil,
     rating         = parsed.rating or 0,
     review_id      = parsed.review_id,
-    session_count  = parsed.session_count or 0,
+    session_count  = parsed.session_count,
     review_text    = parsed.review_text or "",
     notes          = parsed.notes or "",
   }
@@ -796,11 +794,115 @@ function GoodreadsApiLegacy:set_status(book_id, status, rating, shelf_name)
   return result
 end
 
---- Date finished for Reading Challenge: add a completed reading session
--- via GET /reading_sessions/new + POST /review/update/{book_id}.
--- Skips if the review already has a finished session. Does not post to the
--- update feed. Start date is left unset (year finished is what counts).
-function GoodreadsApiLegacy:set_date_finished(book_id, when)
+local REVIEW_ACTION_KEY = "goodreads_review_submit_action"
+
+function GoodreadsApiLegacy:_reviewAction(html, force)
+  local Page = require("goodreads_review_page")
+  local scripts = Page.scripts(html or "")
+  local kept = G_reader_settings and G_reader_settings:readSetting(REVIEW_ACTION_KEY)
+  if not force and type(kept) == "table" and type(kept.id) == "string" then
+    for _i, p in ipairs(scripts) do
+      if p == kept.script then return kept.id end
+    end
+  end
+  table.sort(scripts, function(a, b)
+    local ra = a:find("review", 1, true) and 0 or 1
+    local rb = b:find("review", 1, true) and 0 or 1
+    if ra ~= rb then return ra < rb end
+    return a < b
+  end)
+  for i, path in ipairs(scripts) do
+    if i > 40 then break end
+    local code, body = self:_request("GET", BASE_URL .. path, nil, { ["Accept"] = "*/*" })
+    if code == 200 then
+      local id = Page.actionId(body)
+      if id then
+        if G_reader_settings then
+          G_reader_settings:saveSetting(REVIEW_ACTION_KEY, { id = id, script = path, at = os.time() })
+        end
+        logger.info("Goodreads: review form action found in " .. path)
+        return id
+      end
+    end
+  end
+  return nil
+end
+
+function GoodreadsApiLegacy:_setDateFinishedPage(book_id, t, html, opts)
+  local Page = require("goodreads_review_page")
+  local page = Page.parse(html)
+  if not page then return nil end
+  if not page.book then return { ok = false, error_text = "book id not found on the review page" } end
+  if (page.review_text or "") ~= "" then
+    logger.info("Goodreads: book has a written review; date left to Goodreads UI")
+    return { ok = false, error_text = "written_review" }
+  end
+  if page.session_count == 0 then
+    logger.info("Goodreads: no reading on Goodreads to set finished date on")
+    return { ok = false, error_text = "no_reading" }
+  end
+  local today = os.date("*t")
+  local sessions, index = Page.fillDate(
+    page.sessions,
+    t,
+    opts and opts.replace_today and { year = today.year, month = today.month, day = today.day } or nil
+  )
+  if not sessions then
+    logger.info("Goodreads: every reading already has a finished date, skip")
+    return { ok = true, skipped = true }
+  end
+  local body = Page.body(page, sessions)
+  local function post(action)
+    local extra = {
+      ["Accept"]          = "text/x-component",
+      ["Content-Type"]    = "text/plain;charset=UTF-8",
+      ["Next-Action"]     = action,
+      ["Next-Router-State-Tree"] = Page.routerTree(book_id),
+      ["Referer"]         = BASE_URL .. "/review/edit/" .. book_id,
+      ["Origin"]          = BASE_URL,
+    }
+    return self:_request("POST", BASE_URL .. "/review/edit/" .. book_id, body, extra)
+  end
+  local iso = string.format("%04d-%02d-%02d", t.year, t.month, t.day)
+  local function check()
+    local code, html2 = self:_request(
+      "GET",
+      BASE_URL .. "/review/edit/" .. book_id,
+      nil,
+      { ["Accept"] = "text/html,application/xhtml+xml" },
+      { follow_redirects = true }
+    )
+    local again = code == 200 and Page.parse(html2 or "") or nil
+    local s = again and again.sessions and again.sessions[index]
+    local d = type(s) == "table" and s.endedDate
+    return type(d) == "table"
+      and tonumber(d.year) == t.year
+      and tonumber(d.month) == t.month
+      and tonumber(d.day) == t.day
+  end
+  for attempt = 1, 2 do
+    local action = self:_reviewAction(html, attempt == 2)
+    if not action then return { ok = false, error_text = "review form action not found" } end
+    local code, _r, headers = post(action)
+    if not code then return { ok = false, error_text = _("No network connection") } end
+    local auth = self:_auth_error(code, nil, headers)
+    if auth then
+      report_error(self, auth)
+      return { ok = false, error_text = auth }
+    end
+    if is_success_code(code) and check() then
+      logger.info("Goodreads: date finished=" .. iso .. " (Next.js review page)")
+      return { ok = true, date_read = iso }
+    end
+    logger.warn("Goodreads: review page did not take date (" .. tostring(code) .. ")"
+      .. (attempt == 1 and "; retry action lookup" or ""))
+  end
+  return { ok = false, error_text = "date not taken" }
+end
+
+--- Date finished for Reading Challenge: Next.js review page (Dec 2026) or classic
+-- GET /reading_sessions/new + POST /review/update/{book_id}.
+function GoodreadsApiLegacy:set_date_finished(book_id, when, opts)
   book_id = book_id and tostring(book_id)
   if not book_id or not book_id:match("^%d+$") then
     return { ok = false, error_text = "book_id is nil" }
@@ -834,12 +936,25 @@ function GoodreadsApiLegacy:set_date_finished(book_id, when)
     return { ok = false, error_text = T(_("Network error: %1"), tostring(code)) }
   end
 
+  local tw = when or os.date("*t")
+  local by_page = self:_setDateFinishedPage(
+    book_id,
+    { year = tonumber(tw.year), month = tonumber(tw.month), day = tonumber(tw.day) },
+    body or "",
+    opts
+  )
+  if by_page then return by_page end
+
   local parsed = GoodreadsParser.parse_review_edit(body or "")
   if not parsed then
     return { ok = false, error_text = PARSE_ERROR }
   end
-  if (parsed.session_count or 0) > 0 then
-    logger.info("Goodreads: date finished already set, skip")
+  if parsed.session_count == nil then
+    logger.warn("Goodreads: reading session count unknown; refusing classic date form")
+    return { ok = false, error_text = "reading_session_count_unknown" }
+  end
+  if parsed.session_count > 0 then
+    logger.info("Goodreads: existing reading session found, skip classic add")
     return { ok = true, skipped = true }
   end
 
